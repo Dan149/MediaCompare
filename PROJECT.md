@@ -159,9 +159,9 @@ run on Linux (§6.9).
 
 ### FR-3 Visual duplicate detection (images)
 
-Supported formats (v1): JPEG, PNG, WebP, GIF, BMP, TIFF, AVIF. HEIC/HEIF is desired-if-cheap
-(FFmpeg backend may cover it). **GIFs are treated as images, never as videos**; animated GIFs are
-matched and thumbnailed using their first frame only.
+Supported formats (v1): JPEG, PNG, WebP, static GIF, BMP, and TIFF decoded natively in Rust;
+AVIF and HEIC/HEIF decoded via the system FFmpeg fallback (FR-9). **Static single-frame GIFs are
+treated as images; animated GIFs (multiple frames) are classified and matched as videos** (FR-4).
 
 - **FR-3.1** For every supported image, normalize orientation (EXIF), composite transparency onto
   a neutral background, and compute a **perceptual signature**: 64-bit DCT pHash on a 32×32
@@ -178,7 +178,7 @@ matched and thumbnailed using their first frame only.
 ### FR-4 Visual duplicate detection (videos)
 
 Supported containers/codecs (v1, via a system-installed FFmpeg, never bundled — see FR-9):
-MP4, MKV, MOV, WebM, AVI, M4V, MPEG-TS/PS, WMV.
+MP4, MKV, MOV, WebM, AVI, M4V, MPEG-TS/PS, WMV, and **animated GIFs** (multi-frame GIFs).
 
 **Video-only matching:** visual video comparison uses the video stream only. The audio track is
 ignored for visual matching and does not need to be decoded; it only affects exact byte-level
@@ -233,7 +233,8 @@ match).
   use dedicated views.
 - **FR-6.2** Image view: side-by-side rendering with synchronized zoom/pan and fit-to-window;
   overlay mode with opacity slider; difference heat-map; metrics panel (dimensions, file size,
-  aspect ratio, pHash distance, SSIM/pixel score, confidence score). GIFs show their first frame.
+  aspect ratio, pHash distance, SSIM/pixel score, confidence score). Static GIFs show their frame;
+  animated GIFs open in the video comparison view.
 - **FR-6.3** Video view: two frame viewers showing frames at the same relative timeline position
   (and independent scrubbing), jump-to-sample controls marking most/least similar samples,
   per-sample similarity chart, and metadata comparison. Frames are extracted on demand and cached
@@ -378,7 +379,7 @@ deletion confirmation at the cost of extra reads).
 - Verify: resize both to 256 px long edge (same aspect), compute SSIM and normalized RMSE;
   Balanced pass thresholds (initial: SSIM ≥ 0.90, configurable with the mode).
 
-**Videos (video stream only — audio is ignored, includes GIFs: all frames analyzed):**
+**Videos (video stream only — audio is ignored, includes animated GIFs: all frames analyzed):**
 - Timestamps `t_i = 0.05·D + (0.90·D)·(i + 0.5)/K` for `i = 0..K`, `K = 16` default.
 - Each frame: apply rotation, letterbox/stretch to square, convert to gray, 32×32 pHash.
 - Sequence score: for the active alignment (0 or best of ±2 sample shifts) compute
@@ -450,9 +451,9 @@ sources(id INTEGER PK, root TEXT, added_at, last_scan_at);
 ### 6.5 Media backend
 
 - FFmpeg/FFprobe (system-installed, never bundled — FR-9) are used for video probing, frame
-  extraction, and any image format the Rust `image` crate cannot handle (e.g. HEIC/AVIF
-  fallbacks). The backend is behind a `MediaBackend` trait so it is mockable in tests and
-  degrades cleanly when FFmpeg is absent.
+  extraction, and image formats delegated to the FFmpeg fallback (AVIF and HEIC/HEIF). The backend
+  is behind a `MediaBackend` trait so it is mockable in tests and degrades cleanly when FFmpeg is
+  absent.
 - Discovery and validation run at startup and whenever settings change (FR-9). Without a working
   FFmpeg pair, only the video visual stages are disabled — cataloging, exact matching for all
   files, and all image matching continue to work, and pending video work resumes when FFmpeg is
@@ -559,9 +560,10 @@ and performance:
 - **Antivirus note:** real-time scanning can throttle multi-hundred-GB reads; the docs recommend
   a Defender folder exclusion for large media roots if throughput is poor. MediaCompare itself
   never writes executables or unpacks archives, keeping heuristic triggers low.
-- **Packaging:** per-user Windows installer (MSI or NSIS-based EXE) with Start-menu entry,
-  uninstaller, icon/version metadata. Catalog and cache in `%LOCALAPPDATA%\MediaCompare`, config
-  in `%APPDATA%\MediaCompare`. FFmpeg is discovered on the machine, never shipped (FR-9).
+- **Packaging:** per-user Windows NSIS-based EXE installer (`installer/mediacompare.nsi`) with
+  Start-menu entry, uninstaller, and icon/version metadata. Catalog and cache in
+  `%LOCALAPPDATA%\MediaCompare`, config in `%APPDATA%\MediaCompare`. FFmpeg is discovered on the
+  machine, never shipped (FR-9).
 - **Validation:** the 300 GB / 1M-file soak test and final performance numbers are measured on
   Windows hardware (NVMe and HDD). Windows-specific behavior (Recycle Bin, long paths, file
   identity, share modes, installer smoke test) gets a Windows test pass at each milestone;
@@ -635,7 +637,8 @@ and performance:
   (with fake executables).
 - **Fixture corpus (generated, checked in via scripts, not large binaries):** images
   (original, JPEG q=60, resized 50%, re-encoded WebP, metadata-only change, different image with
-  same layout/colors, crop, animated GIF) and videos (original, remux, H.264→H.265 re-encode,
+  same layout/colors, crop, static GIF, AVIF via FFmpeg) and videos (original, remux, H.264→H.265
+  re-encode, animated GIF,
   resolution change, fps change, rotation metadata, 1 s trim, unrelated video, **same video
   frames with a different audio track**, **different video with the same audio track**) with
   expected pair labels. Recall/precision targets: **Balanced mode: 100% of re-encoded/remuxed/
@@ -669,7 +672,7 @@ and performance:
 |---|---|---|
 | **M0 — Foundations** | Workspace and crate skeleton, core types/config/events, catalog with migrations, `iced` shell window, Linux CI + Windows build job. | Builds and automated tests pass on Linux; Windows build compiles and opens the empty window (Windows validation pass); catalog round-trips. |
 | **M1 — Scan & exact dedupe** | Walker (long-path and file-identity aware), change detection, quick/full BLAKE3 pipeline, exact groups, scan progress/pause/cancel/resume, basic results list. | Exact groups correct on fixtures; rescan skips unchanged files; cancel/resume works; memory bounded; 1M-file enumeration benchmark on Windows recorded. |
-| **M2 — Images, visual matching & comparator** | Image pHash + normalization + SSIM verification (including GIF first-frame handling), multi-index candidate search, grouping/cohesion, image comparison view (side-by-side, overlay, diff, metrics), thumbnails. | Fixture precision/recall targets met for images; comparator works and stays responsive. |
+| **M2 — Images, visual matching & comparator** | Image pHash + normalization + SSIM verification (including static GIF handling and AVIF/HEIC FFmpeg fallback), multi-index candidate search, grouping/cohesion, image comparison view (side-by-side, overlay, diff, metrics), thumbnails. | Fixture precision/recall targets met for images; comparator works and stays responsive. |
 | **M3 — Video matching & frame comparator** | System FFmpeg discovery/validation + setup UI (FR-9), probing, frame sampling & signatures, video-only sequence matching, video comparison view with timeline and sample chart. | Fixture targets met for videos (audio ignored, video-only); app behaves correctly with FFmpeg absent (graceful degradation) and present; frame extraction cancellable/bounded; comparator works. |
 | **M4 — Deletion & safety** | Windows Recycle Bin via forced-recycle `IFileOperation`, Linux trash for dev builds, confirmation modal, keep/delete state, last-copy invariant, group updates, reclaimed-space totals, deletion log/restore hint, ignored pairs. | All FR-7 behaviors verified, including error paths (locked file, file too large for Recycle Bin, missing file); Windows validation pass covers Recycle Bin behavior. |
 | **M5 — Windows hardening & release** | Benchmarks, Windows 300 GB / 1M-file soak test (NVMe + HDD), Windows IO/background-mode tuning, settings UI, themes, keyboard shortcuts, Windows installer, docs. | NFR targets met on Windows; installer produced; Linux dev/test suite green; user guide written. |
@@ -696,8 +699,13 @@ and performance:
 - **FFmpeg is never bundled or auto-downloaded.** Users provide a system FFmpeg/FFprobe; the app
   discovers, validates, and guides setup (FR-9). Exact-byte dedupe for all files and all image
   features work without it.
-- **GIFs are images, never videos.** Classified, matched, and thumbnailed as images using the
-  first frame (FR-3).
+- **Animated GIFs are videos; static GIFs are images.** Multi-frame GIFs are classified and
+  analyzed as videos (all sampled frames via FFmpeg). Single-frame GIFs are classified, matched,
+  and thumbnailed as images (FR-3, FR-4).
+- **AVIF and HEIC/HEIF decode via FFmpeg fallback.** Native Rust `image` decoding handles JPEG,
+  PNG, WebP, static GIF, BMP, and TIFF; AVIF and HEIC/HEIF use the system FFmpeg backend when
+  available.
+- **Windows installer:** per-user NSIS EXE installer (`installer/mediacompare.nsi`).
 - **Platforms:** Windows 10/11 (x86_64) is the end-user target and optimization focus (§6.9).
   Development and automated testing run on Linux; Windows-specific validation and the
   300 GB+ / 1M-file soak test run on Windows. macOS is out of scope for v1.
