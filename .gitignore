@@ -1,0 +1,15 @@
+# Rust build output
+/target/
+
+# Backup files
+**/*.rs.bk
+
+# Debug symbols on MSVC
+*.pdb
+
+# Editor / OS files
+.DS_Store
+Thumbs.db
+*.swp
+.idea/
+.vscode/
