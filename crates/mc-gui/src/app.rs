@@ -5,7 +5,9 @@ use std::time::Duration;
 
 use crossbeam_channel::{Receiver, bounded};
 use iced::keyboard::{self, Key, key::Named};
-use iced::widget::{Space, button, column, container, image as img_widget, row, stack, text};
+use iced::widget::{
+    Space, button, column, container, horizontal_rule, image as img_widget, row, stack, text,
+};
 use iced::{Alignment, Element, Event, Length, Subscription, Task, Theme, event, time, window};
 use mc_catalog::Catalog;
 use mc_core::{
@@ -21,7 +23,12 @@ use mc_media::{
 };
 use tokio_util::sync::CancellationToken;
 
-use crate::theme::{banner_warn_style, card_style, resolve_theme};
+use crate::fmt::format_bytes;
+use crate::theme::{
+    AMBER, EMERALD, ROSE_ACCENT, badge_style, brand_dot_style, ghost_button, muted_text_style,
+    nav_button, pill_muted_style, resolve_theme, sidebar_style, subtle_rule, subtle_text_style,
+    toast_style,
+};
 use crate::views::compare_image::{ImageCompareMode, ImageCompareState};
 use crate::views::compare_video::VideoCompareState;
 use crate::views::delete_modal::PendingDelete;
@@ -74,6 +81,7 @@ pub enum Message {
     ImageCompareLoaded(Result<ImageComparePayload, String>),
     // Video compare
     VideoTimelineChanged(f32),
+    VideoTimelineRelease,
     VideoTimelineCommit(f32),
     VideoFramesLoaded(Result<VideoFramesPayload, String>),
     // Deletion
@@ -244,10 +252,20 @@ impl MediaCompareApp {
             self.issues = cat.list_issues(0, 200).unwrap_or_default();
             self.deletions = cat.list_deletions(0, 200).unwrap_or_default();
             if let Some(gid) = self.selected_group {
-                self.group_detail = cat.get_group_detail(gid).ok().flatten();
-                if self.group_detail.is_none() {
+                let still_visible = self.groups.iter().any(|g| g.id == gid);
+                if still_visible {
+                    self.group_detail = cat.get_group_detail(gid).ok().flatten();
+                } else {
                     self.selected_group = None;
+                    self.group_detail = None;
                 }
+            }
+            // Auto-select the first visible duplicate group so the user sees actionable details immediately.
+            if self.selected_group.is_none()
+                && let Some(first) = self.groups.first()
+            {
+                self.selected_group = Some(first.id);
+                self.group_detail = cat.get_group_detail(first.id).ok().flatten();
             }
         }
     }
@@ -354,16 +372,19 @@ impl MediaCompareApp {
                                 self.scanning = false;
                                 finished = true;
                                 self.toast = Some(if cancelled {
-                                    "Scan cancelled".to_string()
+                                    "Scan cancelled.".to_string()
                                 } else if video_visual_skipped {
                                     format!(
-                                        "Scan complete (read {} B). FFmpeg missing: visual video matching skipped.",
-                                        bytes_read_from_disk
+                                        "Scan complete ({} read). FFmpeg missing — visual video matching skipped.",
+                                        format_bytes(bytes_read_from_disk)
                                     )
+                                } else if self.summary.total_groups == 0 {
+                                    "Scan complete — no duplicates found!".to_string()
                                 } else {
                                     format!(
-                                        "Scan complete ({} groups found)",
-                                        self.summary.total_groups
+                                        "Scan complete — found {} duplicate groups ({} to free).",
+                                        self.summary.total_groups,
+                                        format_bytes(self.summary.total_reclaimable_bytes)
                                     )
                                 });
                             }
@@ -379,7 +400,8 @@ impl MediaCompareApp {
                                 refreshed = true;
                             }
                             EngineEvent::CacheCleared(freed) => {
-                                self.toast = Some(format!("Cleared {freed} B from cache"));
+                                self.toast =
+                                    Some(format!("Cleared {} from cache.", format_bytes(freed)));
                             }
                         }
                     }
@@ -413,9 +435,9 @@ impl MediaCompareApp {
                     match cat.add_source(&path) {
                         Ok(_) => {
                             self.sources = cat.list_sources().unwrap_or_default();
-                            self.toast = Some(format!("Added source: {}", path.display()));
+                            self.toast = Some(format!("Added folder: {}", path.display()));
                         }
-                        Err(e) => self.toast = Some(format!("Failed to add folder: {e}")),
+                        Err(e) => self.toast = Some(format!("Could not add folder: {e}")),
                     }
                 }
             }
@@ -424,6 +446,7 @@ impl MediaCompareApp {
                 if let Some(cat) = &self.catalog {
                     let _ = cat.remove_source(sid);
                     self.reload_all();
+                    self.toast = Some("Folder removed from scan list.".to_string());
                 }
             }
             Message::SetDetectionMode(mode) => {
@@ -491,11 +514,13 @@ impl MediaCompareApp {
             Message::ToggleHideZeroByte(hide) => {
                 self.filter.hide_zero_byte = hide;
                 self.config.ui.hide_zero_byte = hide;
+                let _ = self.config.save(&self.paths.config_file);
                 self.reload_all();
             }
             Message::SetSort(sort) => {
                 self.sort = sort;
                 self.reload_all();
+                return self.queue_visible_thumbnails();
             }
             Message::SelectGroup(gid) => {
                 self.selected_group = Some(gid);
@@ -515,9 +540,8 @@ impl MediaCompareApp {
                     && let (Ok(Some(a)), Ok(Some(b))) = (cat.get_file(fa), cat.get_file(fb))
                 {
                     let _ = cat.record_ignored_pair(&a.path_key, &b.path_key);
-                    self.toast = Some(
-                        "Pair marked as not a duplicate (excluded on next rescan)".to_string(),
-                    );
+                    self.toast =
+                        Some("Marked as not a duplicate — excluded on next scan.".to_string());
                     self.group_detail = cat.get_group_detail(gid).ok().flatten();
                     self.screen = Screen::Results;
                     self.image_compare = None;
@@ -604,6 +628,12 @@ impl MediaCompareApp {
                     st.timeline_pos = pos;
                 }
             }
+            Message::VideoTimelineRelease => {
+                if let Some(st) = &mut self.video_compare {
+                    st.loading = true;
+                    return self.load_video_frames_task();
+                }
+            }
             Message::VideoTimelineCommit(pos) => {
                 if let Some(st) = &mut self.video_compare {
                     st.timeline_pos = pos;
@@ -682,16 +712,20 @@ impl MediaCompareApp {
             Message::DeleteFinished(res) => {
                 match res {
                     Ok(rec) => {
+                        let name = crate::fmt::file_name(&rec.path);
                         let restore_hint = if rec.method == "trash" {
                             if cfg!(windows) {
-                                " (restore via File Explorer → Recycle Bin)"
+                                " — restore from Recycle Bin if needed."
                             } else {
-                                " (restore via Trash)"
+                                " — restore from Trash if needed."
                             }
                         } else {
-                            ""
+                            "."
                         };
-                        self.toast = Some(format!("{}: {}{}", rec.outcome, rec.path, restore_hint));
+                        self.toast = Some(format!(
+                            "Removed {name} ({}){restore_hint}",
+                            format_bytes(rec.size)
+                        ));
                     }
                     Err(e) => {
                         self.toast = Some(format!("Delete failed: {e}"));
@@ -708,7 +742,8 @@ impl MediaCompareApp {
             Message::RescanFile(fid) => {
                 if let Some(cat) = &self.catalog {
                     let _ = cat.mark_file_pending_for_rescan(fid);
-                    self.toast = Some("File queued for rescan. Run Scan to refresh.".to_string());
+                    self.toast =
+                        Some("File queued for rescan. Start a scan to refresh.".to_string());
                 }
             }
             Message::FfmpegDirChanged(s) => {
@@ -739,23 +774,37 @@ impl MediaCompareApp {
                 } else {
                     Some(PathBuf::from(trimmed))
                 };
+                let _ = self.config.save(&self.paths.config_file);
                 self.refresh_ffmpeg();
                 self.toast = Some(if self.ffmpeg.available {
                     format!(
-                        "FFmpeg OK: {}",
+                        "FFmpeg ready: {}",
                         self.ffmpeg.version.as_deref().unwrap_or("detected")
                     )
                 } else {
-                    "FFmpeg not found at configured path".to_string()
+                    "FFmpeg was not found at that location.".to_string()
                 });
             }
-            Message::ToggleFollowSymlinks(v) => self.config.scan.follow_symlinks = v,
-            Message::ToggleThoroughRescan(v) => self.config.scan.thorough_rescan = v,
-            Message::ToggleParanoidVerify(v) => self.config.scan.paranoid_verify = v,
+            Message::ToggleFollowSymlinks(v) => {
+                self.config.scan.follow_symlinks = v;
+                let _ = self.config.save(&self.paths.config_file);
+            }
+            Message::ToggleThoroughRescan(v) => {
+                self.config.scan.thorough_rescan = v;
+                let _ = self.config.save(&self.paths.config_file);
+            }
+            Message::ToggleParanoidVerify(v) => {
+                self.config.scan.paranoid_verify = v;
+                let _ = self.config.save(&self.paths.config_file);
+            }
             Message::ToggleBackgroundMode => {
                 self.config.resources.background_mode = !self.config.resources.background_mode;
+                let _ = self.config.save(&self.paths.config_file);
             }
-            Message::SetTheme(t) => self.config.ui.theme = t,
+            Message::SetTheme(t) => {
+                self.config.ui.theme = t;
+                let _ = self.config.save(&self.paths.config_file);
+            }
             Message::ClearCache => {
                 let p = self
                     .paths
@@ -763,14 +812,15 @@ impl MediaCompareApp {
                 let f1 = clear_cache_dir(&p.thumbs_dir).unwrap_or(0);
                 let f2 = clear_cache_dir(&p.frames_dir).unwrap_or(0);
                 self.thumbs.clear();
+                self.thumbs_in_flight.clear();
                 self.toast = Some(format!(
-                    "Cleared {} bytes from thumbnail/frame cache",
-                    f1 + f2
+                    "Cleared {} from thumbnail & frame cache.",
+                    format_bytes(f1 + f2)
                 ));
             }
             Message::SaveSettings => match self.config.save(&self.paths.config_file) {
-                Ok(()) => self.toast = Some("Settings saved".to_string()),
-                Err(e) => self.toast = Some(format!("Save failed: {e}")),
+                Ok(()) => self.toast = Some("Settings saved.".to_string()),
+                Err(e) => self.toast = Some(format!("Could not save settings: {e}")),
             },
             Message::DismissToast => {
                 self.toast = None;
@@ -809,6 +859,39 @@ impl MediaCompareApp {
                             ) =>
                         {
                             return self.update(Message::StepComparePair(1));
+                        }
+                        Key::Named(Named::ArrowDown)
+                            if self.screen == Screen::Results
+                                && self.pending_delete.is_none()
+                                && !self.groups.is_empty() =>
+                        {
+                            let idx = self
+                                .selected_group
+                                .and_then(|gid| self.groups.iter().position(|g| g.id == gid))
+                                .map(|i| (i + 1).min(self.groups.len() - 1))
+                                .unwrap_or(0);
+                            return self.update(Message::SelectGroup(self.groups[idx].id));
+                        }
+                        Key::Named(Named::ArrowUp)
+                            if self.screen == Screen::Results
+                                && self.pending_delete.is_none()
+                                && !self.groups.is_empty() =>
+                        {
+                            let idx = self
+                                .selected_group
+                                .and_then(|gid| self.groups.iter().position(|g| g.id == gid))
+                                .map(|i| i.saturating_sub(1))
+                                .unwrap_or(0);
+                            return self.update(Message::SelectGroup(self.groups[idx].id));
+                        }
+                        Key::Named(Named::Enter)
+                            if self.screen == Screen::Results && self.pending_delete.is_none() =>
+                        {
+                            if let Some(detail) = &self.group_detail
+                                && detail.members.len() >= 2
+                            {
+                                return self.update(Message::OpenComparePair(detail.group.id, 0));
+                            }
                         }
                         _ => {}
                     }
@@ -999,43 +1082,157 @@ impl MediaCompareApp {
         )
     }
 
-    pub fn view(&self) -> Element<'_, Message> {
-        let nav = container(
-            row![
+    fn sidebar(&self) -> Element<'_, Message> {
+        let brand = row![
+            container(Space::new(Length::Fixed(14.0), Length::Fixed(14.0)))
+                .width(Length::Fixed(14.0))
+                .height(Length::Fixed(14.0))
+                .style(brand_dot_style),
+            column![
                 text("MediaCompare").size(16),
-                Space::with_width(Length::Fixed(18.0)),
-                nav_btn(self.screen, Screen::Home, "Sources"),
-                nav_btn(
-                    self.screen,
-                    Screen::Scan,
-                    if self.scanning { "Scan ●" } else { "Scan" }
-                ),
-                nav_btn(
-                    self.screen,
-                    Screen::Results,
-                    &format!("Results ({})", self.summary.total_groups)
-                ),
-                nav_btn(
-                    self.screen,
-                    Screen::Issues,
-                    &format!("Issues ({})", self.summary.issue_count)
-                ),
-                nav_btn(self.screen, Screen::Settings, "Settings"),
-                Space::with_width(Length::Fill),
-                text(if self.ffmpeg.available {
-                    "FFmpeg: OK"
+                text("Duplicate Finder").size(11).style(subtle_text_style),
+            ]
+            .spacing(1),
+        ]
+        .spacing(10)
+        .align_y(Alignment::Center);
+
+        let nav_items = column![
+            sidebar_nav_item(
+                self.screen == Screen::Home,
+                Screen::Home,
+                "1  Folders",
+                (!self.sources.is_empty()).then(|| self.sources.len().to_string()),
+                false,
+            ),
+            sidebar_nav_item(
+                self.screen == Screen::Scan,
+                Screen::Scan,
+                if self.scanning {
+                    "2  Scanning…"
                 } else {
-                    "FFmpeg: Missing"
-                })
-                .size(12),
+                    "2  Scan"
+                },
+                self.scanning.then(|| "LIVE".to_string()),
+                self.scanning,
+            ),
+            sidebar_nav_item(
+                matches!(
+                    self.screen,
+                    Screen::Results | Screen::CompareImage | Screen::CompareVideo
+                ),
+                Screen::Results,
+                "3  Duplicates",
+                (self.summary.total_groups > 0).then(|| self.summary.total_groups.to_string()),
+                self.summary.total_groups > 0,
+            ),
+            Space::with_height(8),
+            horizontal_rule(1).style(subtle_rule),
+            Space::with_height(8),
+            sidebar_nav_item(
+                self.screen == Screen::Issues,
+                Screen::Issues,
+                "Activity",
+                (self.summary.issue_count > 0).then(|| self.summary.issue_count.to_string()),
+                self.summary.issue_count > 0,
+            ),
+            sidebar_nav_item(
+                self.screen == Screen::Settings,
+                Screen::Settings,
+                "Settings",
+                None,
+                false,
+            ),
+        ]
+        .spacing(4);
+
+        let reclaimed_box: Element<'_, Message> = if self.summary.reclaimed_bytes_total > 0 {
+            container(
+                column![
+                    text("Space Freed").size(11).style(subtle_text_style),
+                    text(format_bytes(self.summary.reclaimed_bytes_total))
+                        .size(15)
+                        .color(EMERALD),
+                ]
+                .spacing(2),
+            )
+            .padding([8, 10])
+            .width(Length::Fill)
+            .style(pill_muted_style)
+            .into()
+        } else {
+            Space::with_height(0).into()
+        };
+
+        let ff_badge_color = if self.ffmpeg.available {
+            EMERALD
+        } else {
+            AMBER
+        };
+        let ff_label = if self.ffmpeg.available {
+            "FFmpeg Ready"
+        } else {
+            "FFmpeg Setup"
+        };
+        let ff_btn = button(
+            row![
+                text("●").size(10).color(ff_badge_color),
+                text(ff_label).size(12).color(ff_badge_color),
+                Space::with_width(Length::Fill),
+                text(if self.ffmpeg.available { "OK" } else { "→" })
+                    .size(11)
+                    .style(muted_text_style),
             ]
             .spacing(8)
             .align_y(Alignment::Center),
         )
-        .padding([8, 16])
+        .on_press(Message::Navigate(Screen::Settings))
+        .padding([8, 10])
         .width(Length::Fill)
-        .style(card_style);
+        .style(move |_theme, _status| button::Style {
+            background: Some(iced::Background::Color(iced::Color::from_rgba(
+                ff_badge_color.r,
+                ff_badge_color.g,
+                ff_badge_color.b,
+                0.12,
+            ))),
+            text_color: ff_badge_color,
+            border: iced::Border {
+                radius: 8.0.into(),
+                width: 1.0,
+                color: iced::Color::from_rgba(
+                    ff_badge_color.r,
+                    ff_badge_color.g,
+                    ff_badge_color.b,
+                    0.40,
+                ),
+            },
+            shadow: iced::Shadow::default(),
+        });
 
+        let hint = text("Ctrl+O  Add folder").size(11).style(subtle_text_style);
+
+        container(
+            column![
+                brand,
+                Space::with_height(18),
+                nav_items,
+                Space::with_height(Length::Fill),
+                reclaimed_box,
+                ff_btn,
+                hint,
+            ]
+            .spacing(10)
+            .height(Length::Fill),
+        )
+        .width(Length::Fixed(220.0))
+        .height(Length::Fill)
+        .padding(16)
+        .style(sidebar_style)
+        .into()
+    }
+
+    pub fn view(&self) -> Element<'_, Message> {
         let body: Element<'_, Message> = match self.screen {
             Screen::Home => home::view(
                 &self.sources,
@@ -1048,6 +1245,7 @@ impl MediaCompareApp {
                 &self.progress,
                 self.scanning,
                 self.config.resources.background_mode,
+                self.summary.total_groups,
             ),
             Screen::Results => results::view(
                 &self.summary,
@@ -1097,23 +1295,34 @@ impl MediaCompareApp {
         let toast_bar: Element<'_, Message> = if let Some(msg) = &self.toast {
             container(
                 row![
+                    text("●").size(10).color(ROSE_ACCENT),
                     text(msg).size(12).width(Length::Fill),
-                    button(text("Dismiss")).on_press(Message::DismissToast),
+                    button(text("Dismiss").size(12))
+                        .on_press(Message::DismissToast)
+                        .padding([4, 10])
+                        .style(ghost_button),
                 ]
-                .spacing(8)
+                .spacing(10)
                 .align_y(Alignment::Center),
             )
-            .padding([6, 14])
+            .padding([8, 18])
             .width(Length::Fill)
-            .style(banner_warn_style)
+            .style(toast_style)
             .into()
         } else {
             Space::with_height(0).into()
         };
 
-        let base: Element<'_, Message> = column![nav, body, toast_bar]
-            .height(Length::Fill)
+        let main_col = column![
+            container(body).width(Length::Fill).height(Length::Fill),
+            toast_bar
+        ]
+        .width(Length::Fill)
+        .height(Length::Fill);
+
+        let base: Element<'_, Message> = row![self.sidebar(), main_col]
             .width(Length::Fill)
+            .height(Length::Fill)
             .into();
 
         if let Some(pending) = &self.pending_delete {
@@ -1133,13 +1342,32 @@ fn blend_rgba(a: &[u8], b: &[u8], opacity: f32) -> Vec<u8> {
         .collect()
 }
 
-fn nav_btn<'a>(active: Screen, target: Screen, label: &str) -> Element<'a, Message> {
-    let text_lbl = if active == target {
-        format!("[{label}]")
-    } else {
-        label.to_string()
-    };
-    button(text(text_lbl))
+fn sidebar_nav_item<'a>(
+    active: bool,
+    target: Screen,
+    label: &'a str,
+    count: Option<String>,
+    highlight: bool,
+) -> Element<'a, Message> {
+    let mut content = row![text(label).size(13).width(Length::Fill)]
+        .spacing(8)
+        .align_y(Alignment::Center);
+    if let Some(badge_txt) = count {
+        let badge = if highlight {
+            container(text(badge_txt).size(10))
+                .padding([2, 7])
+                .style(|_| badge_style(ROSE_ACCENT))
+        } else {
+            container(text(badge_txt).size(10))
+                .padding([2, 7])
+                .style(pill_muted_style)
+        };
+        content = content.push(badge);
+    }
+    button(content)
         .on_press(Message::Navigate(target))
+        .padding([10, 12])
+        .width(Length::Fill)
+        .style(nav_button(active))
         .into()
 }

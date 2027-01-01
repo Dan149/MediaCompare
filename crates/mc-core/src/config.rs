@@ -165,17 +165,19 @@ impl Default for ResourceConfig {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ThemeMode {
-    Light,
-    Dark,
     #[default]
+    DarkRed,
+    Dark,
+    Light,
     System,
 }
 
 impl ThemeMode {
     pub fn label(self) -> &'static str {
         match self {
-            Self::Light => "Light",
+            Self::DarkRed => "Crimson Dark",
             Self::Dark => "Dark",
+            Self::Light => "Light",
             Self::System => "System",
         }
     }
@@ -192,7 +194,7 @@ pub struct UiConfig {
 impl Default for UiConfig {
     fn default() -> Self {
         Self {
-            theme: ThemeMode::System,
+            theme: ThemeMode::DarkRed,
             thumbnail_size: 160,
             hide_zero_byte: true,
             cache_dir: None,
